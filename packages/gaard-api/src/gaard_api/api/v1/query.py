@@ -70,6 +70,9 @@ from gaard_api.admin.services import (
 )
 from gaard_api.auth_dependencies import AuthenticatedSession, get_current_enterprise_api_user
 from gaard_api.conversations import (
+    build_session_findings,
+    build_session_mappings,
+    update_owned_conversation,
     ConversationPrincipal,
     ambiguous_context_response,
     build_compact_conversation_context,
@@ -938,6 +941,12 @@ def run_sql_request(
             connector_id=learning_connector_id,
             audit_id=audit_log.id if audit_log is not None else None,
         )
+        exc.metadata.update(
+            datasource_id=audit_request.datasource_id,
+            datasource_ids=audit_request.datasource_ids,
+        )
+        if audit_log is not None:
+            exc.metadata["data_query_audit_id"] = audit_log.id
         raise
     except QueryPipelineStepError as exc:
         detected_datasource_ids = detect_datasource_ids_from_sql(
@@ -1189,16 +1198,14 @@ def resolve_request_conversation(
         return conversation, classification, None
 
     classification = classification.model_copy(update={"standalone_question": standalone_question})
-    return (
-        conversation,
-        classification,
-        request.model_copy(
-            update={
-                "question": standalone_question,
-                "conversation_id": conversation.conversation_id,
-            }
-        ),
+    rewritten_request = request.model_copy(
+        update={
+            "question": standalone_question,
+            "conversation_id": conversation.conversation_id,
+        },
     )
+    rewritten_request._original_question = request.question
+    return conversation, classification, rewritten_request
 
 
 def deterministic_follow_up_classification(
@@ -1867,10 +1874,54 @@ def get_conversation(
         conversation_id,
         conversation_principal(_user),
     )
+    item = serialize_conversation(conversation)
+    _, contexts = effective_query_request(
+        QueryRequest(question="Session context", datasource_ids=item["datasource_ids"]),
+        _user,
+    )
+    allowed_sources = {connector.connector_key for connector, _cache in contexts}
     return {
-        "item": serialize_conversation(conversation),
-        "turns": list_conversation_turns(conversation.conversation_id, limit=limit),
+        "item": item,
+        "turns": list_conversation_turns(
+            conversation.conversation_id, limit=limit, allowed_datasource_ids=allowed_sources,
+        ),
+        "session_findings": build_session_findings(conversation_id, allowed_sources),
+        "session_mappings": build_session_mappings(
+            conversation_id, allowed_sources,
+            disabled_mapping_ids=item["summary"].get("disabled_mapping_ids", []),
+            include_disabled=True,
+        ),
     }
+
+
+class ConversationContextUpdate(BaseModel):
+    session_context: str = Field(max_length=8000)
+    disabled_mapping_ids: list[str] | None = Field(default=None, max_length=100)
+
+
+@router.patch("/conversations/{conversation_id}/context")
+def update_conversation_context(
+    conversation_id: str,
+    request: ConversationContextUpdate,
+    user: AuthenticatedSession = Depends(get_current_enterprise_api_user),
+) -> dict[str, Any]:
+    item = update_owned_conversation(
+        conversation_id, conversation_principal(user), session_context=request.session_context,
+        disabled_mapping_ids=request.disabled_mapping_ids,
+    )
+    if item is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {"item": item}
+
+
+@router.delete("/conversations/{conversation_id}")
+def delete_conversation(
+    conversation_id: str,
+    user: AuthenticatedSession = Depends(get_current_enterprise_api_user),
+) -> dict[str, str]:
+    if update_owned_conversation(conversation_id, conversation_principal(user)) is None:
+        raise HTTPException(status_code=404, detail="Conversation not found.")
+    return {"status": "deleted"}
 
 
 @router.post("/query", response_model=QueryResponse)

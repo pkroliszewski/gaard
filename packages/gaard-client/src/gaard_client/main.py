@@ -3,7 +3,7 @@ import os
 from collections.abc import AsyncIterator
 from importlib.resources import as_file, files
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlencode, urlparse
 
 import httpx2 as httpx
@@ -39,6 +39,10 @@ class ClientQueryRequest(BaseModel):
     conversation_id: str | None = None
     context_mode: str = "auto"
     datasource_ids: list[str] = Field(default_factory=list)
+
+
+class ClientAnalysisRequest(ClientQueryRequest):
+    mode: Literal["analysis", "sql"] = "analysis"
 
 
 class ClientLoginRequest(BaseModel):
@@ -320,6 +324,42 @@ async def get_conversation_backend(
     return await proxy_json_request(
         "GET",
         conversation_url,
+        timeout=30.0,
+        request_kwargs={"headers": backend_auth_headers(authorization)},
+    )
+
+
+class ClientConversationContextUpdate(BaseModel):
+    session_context: str = Field(max_length=8000)
+    disabled_mapping_ids: list[str] | None = Field(default=None, max_length=100)
+
+
+@app.patch("/api/conversations/{conversation_id}/context")
+async def update_conversation_context_backend(
+    conversation_id: str,
+    request: ClientConversationContextUpdate,
+    backend_url: str | None = None,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    backend = normalize_backend_url(backend_url or get_default_backend_url())
+    return await proxy_json_request(
+        "PATCH",
+        f"{backend}/api/v1/conversations/{conversation_id}/context",
+        timeout=30.0,
+        request_kwargs=backend_request_kwargs(authorization, request.model_dump()),
+    )
+
+
+@app.delete("/api/conversations/{conversation_id}")
+async def delete_conversation_backend(
+    conversation_id: str,
+    backend_url: str | None = None,
+    authorization: str | None = Header(default=None),
+) -> dict[str, Any]:
+    backend = normalize_backend_url(backend_url or get_default_backend_url())
+    return await proxy_json_request(
+        "DELETE",
+        f"{backend}/api/v1/conversations/{conversation_id}",
         timeout=30.0,
         request_kwargs={"headers": backend_auth_headers(authorization)},
     )
@@ -916,11 +956,13 @@ async def query_backend_stream(
 
 @app.post("/api/analysis/stream")
 async def analysis_backend_stream(
-    request: ClientQueryRequest,
+    request: ClientAnalysisRequest,
     authorization: str | None = Header(default=None),
 ) -> StreamingResponse:
     backend_url = normalize_backend_url(request.backend_url or get_default_backend_url())
     analysis_url = f"{backend_url}/api/v1/analysis/stream"
+    if request.mode == "sql":
+        analysis_url += "?mode=sql"
 
     async def stream_backend() -> AsyncIterator[str]:
         async for chunk in proxy_stream(

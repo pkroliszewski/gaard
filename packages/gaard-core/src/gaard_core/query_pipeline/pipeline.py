@@ -123,9 +123,12 @@ class QueryPipeline:
                 metadata=metadata,
             )
 
+        answer_request = request
+        if request._original_question is not None:
+            answer_request = request.model_copy(update={"question": request._original_question})
         try:
             answer = self.interpreter.interpret(
-                request=request,
+                request=answer_request,
                 result=result,
                 sql=generated_sql.sql,
             )

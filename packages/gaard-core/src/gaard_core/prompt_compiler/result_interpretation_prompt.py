@@ -35,7 +35,7 @@ class ResultInterpretationPromptCompiler:
 Your task is to explain SQL query results to the user.
 
 Rules:
-- Answer in the same language as the user's question.
+- Answer entirely in the same language as the user's question. Infer it only from the question, regardless of the language of SQL, column names, or returned values.
 - Pay attention to correct user's language grammar and plural forms.
 - Use only the data provided in the result.
 - Do not invent facts.

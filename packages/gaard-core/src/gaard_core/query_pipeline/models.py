@@ -1,7 +1,7 @@
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class OutputClassification(StrEnum):
@@ -56,6 +56,7 @@ class QueryRequest(BaseModel):
     interpret: bool = True
     conversation_id: str | None = None
     context_mode: ContextMode = ContextMode.AUTO
+    _original_question: str | None = PrivateAttr(default=None)
 
 
 class GeneratedSql(BaseModel):

@@ -9,6 +9,10 @@ var storedMustChangePassword = localStorage.getItem("gaard_client_must_change_pa
 var storedEnterpriseAccess = localStorage.getItem("gaard_client_enterprise_access") === "true";
 var storedActiveView = localStorage.getItem("gaard_client_active_view") || "";
 var storedConversationId = localStorage.getItem("gaard_client_active_conversation_id") || "";
+var modeOptions = {
+  sql: { label: "SQL Query", hint: "For data questions, creates one SQL query you can save as a widget." },
+  analysis: { label: "Data Analysis", hint: "Can combine results from multiple queries into one answer." }
+};
 var storedSidebarCollapsed = localStorage.getItem("gaard_client_sidebar_collapsed") === "true";
 var state = {
   backendUrl: configuredBackendUrl,
@@ -20,7 +24,7 @@ var state = {
   mustChangePassword: storedMustChangePassword,
   passwordChangeError: "",
   activeView: normalizeView(params.get("view") || storedActiveView),
-  queryMode: normalizeQueryMode(params.get("mode")),
+  queryMode: normalizeQueryMode(params.get("mode") || localStorage.getItem("gaard_client_query_mode")),
   messages: [],
   nextMessageId: 1,
   conversationId: storedConversationId,
@@ -28,6 +32,9 @@ var state = {
   conversationsLoaded: false,
   conversationsLoading: false,
   conversationsError: "",
+  sessionsOpen: localStorage.getItem("gaard_client_sessions_open") !== "false",
+  sessionsScrollTop: 0,
+  sessionDialog: null,
   pending: false,
   error: "",
   apiError: null,
@@ -348,15 +355,12 @@ function renderErrorIcon() {
     </svg>`;
 }
 function renderSidebar() {
-  const items = state.token && !state.enterpriseAccess ? [
-    ["analysis", "Dashboards", "Your saved dashboards"]
-  ] : [
-    ["home", "Home", "Ask your data"],
-    ["analysis", "Analysis", "Dashboards"],
-    ["metrics", "Metrics", "Dashboard widgets"],
-    ["datasources", "Datasources", "Files and sources"],
-    ["queries", "My Queries", "Chat history"],
-    ["alerts", "Alerts", "Alert definitions"]
+  const dashboardItem = ["analysis", "Dashboards", "Reports based on chat"];
+  const items = state.token && !state.enterpriseAccess ? [dashboardItem] : [
+    ["home", "Ask data", "Data analysis"],
+    dashboardItem,
+    ["metrics", "Widgets", "Saved dashboard queries"],
+    ["datasources", "Datasources", "Files and sources"]
   ];
   const toggleTitle = state.sidebarCollapsed ? "Expand navigation" : "Collapse navigation";
   return `
@@ -542,30 +546,189 @@ function renderApiErrorBanner() {
 }
 function renderHomeView() {
   return `
-    <section class="chat-shell" aria-label="GAARD chat">
-      <section class="history" aria-live="polite">
-        ${state.messages.length ? state.messages.map(renderMessage).join("") : renderEmptyState()}
+    <div class="chat-layout ${state.token ? (state.sessionsOpen ? "with-sessions" : "sessions-collapsed") : ""}">
+      <section class="chat-shell" aria-label="GAARD chat">
+        <section class="history" aria-live="polite">
+          ${state.messages.length ? state.messages.map(renderMessage).join("") : renderEmptyState()}
+        </section>
+        ${renderQueryForm()}
       </section>
-      ${renderQueryForm()}
-    </section>`;
+      ${state.token ? renderSessionsPanel() : ""}
+    </div>`;
+}
+function renderSessionsPanel() {
+  const toggleLabel = state.sessionsOpen ? "Collapse sessions panel" : "Expand sessions panel";
+  return `
+    <aside class="sessions-panel" aria-label="Recent Sessions">
+      <div class="sessions-content" id="sessions-panel" ${state.sessionsOpen ? "" : "hidden"}>
+      <header class="sessions-header">
+        <strong>Recent Sessions</strong>
+        <button class="primary" type="button" data-new-chat ${state.pending ? "disabled" : ""}>New Session</button>
+      </header>
+      <div class="sessions-list">
+        ${state.conversationsError ? `<p role="alert">${escapeHtml(state.conversationsError)}</p>` : ""}
+        ${state.conversations.length ? state.conversations.map((session) => `
+          <article class="session-entry ${session.id === state.conversationId ? "active" : ""}">
+            <button class="session-title" type="button" data-open-conversation="${escapeHtml(session.id)}"
+              ${session.id === state.conversationId ? 'aria-current="true"' : ""}>
+              ${escapeHtml(session.title)}
+            </button>
+            <button class="session-delete" type="button" data-delete-session="${escapeHtml(session.id)}"
+              aria-label="Delete session: ${escapeHtml(session.title)}" title="Delete session" ${state.pending ? "disabled" : ""}>${renderIcon("trash")}</button>
+            <time datetime="${escapeHtml(session.updated_at || "")}">${escapeHtml(formatDateTime(session.updated_at))}</time>
+            <p>${escapeHtml(session.description || session.latest_question || "")}</p>
+            <button class="session-context-link" type="button" data-edit-session="${escapeHtml(session.id)}">Session Context</button>
+          </article>`).join("") : `<p>${state.conversationsLoading ? "Loading sessions…" : "No saved sessions."}</p>`}
+      </div>
+      </div>
+      <footer class="sessions-footer">
+        <button class="icon-button sessions-toggle" type="button" data-toggle-sessions
+          aria-expanded="${state.sessionsOpen}" aria-controls="sessions-panel"
+          aria-label="${toggleLabel}" title="${toggleLabel}">
+          ${renderIcon(state.sessionsOpen ? "panelCollapse" : "panelExpand")}
+        </button>
+      </footer>
+    </aside>`;
+}
+function renderSessionDialog() {
+  const dialog = state.sessionDialog;
+  return `
+    <div class="dashboard-dialog-overlay">
+      <section class="dashboard-dialog" role="dialog" aria-modal="true" aria-labelledby="session-dialog-title">
+        <h2 id="session-dialog-title">Session Context</h2>
+        <p>${escapeHtml(dialog.title)}</p>
+        <div class="session-findings">
+          <h3>GAARD Findings</h3>
+          ${dialog.mappings.length ? `<h4>Reusable Values</h4><ul>${dialog.mappings.map((mapping) => `
+            <li><label><input type="checkbox" data-session-mapping="${escapeHtml(mapping.id)}" ${mapping.enabled ? "checked" : ""} ${dialog.pending ? "disabled" : ""}>
+              ${escapeHtml(mapping.term)} → ${escapeHtml(mapping.label)} (${escapeHtml(mapping.code)}) · Audit #${escapeHtml(mapping.audit_id)}</label></li>`).join("")}</ul>` : ""}
+          ${dialog.loading ? "<p>Loading findings…</p>" : dialog.findings.length ? dialog.findings.map((finding) => `
+            <details>
+              <summary>${escapeHtml(finding.question)}
+                ${Number.isInteger(finding.result_summary?.row_count) ? ` · ${finding.result_summary.row_count} rows` : ""}
+              </summary>
+              ${finding.verified_mappings?.length ? `<h4>Verified Values</h4><ul>${finding.verified_mappings.map((mapping) => `
+                <li>${escapeHtml(mapping.term)} → ${escapeHtml(mapping.label)} (${escapeHtml(mapping.code)})</li>`).join("")}</ul>` : ""}
+              ${finding.result_summary?.scalar_count != null ? `<p>Result: ${escapeHtml(finding.result_summary.scalar_count)}</p>` : ""}
+              ${finding.steps.length ? `<ul>${finding.steps.map((step) => `<li>${escapeHtml(step)}</li>`).join("")}</ul>` : ""}
+              ${finding.suggestions?.length ? `<h4>Suggested Data Source Rules</h4><ul>${finding.suggestions.map((suggestion) => `
+                <li>${escapeHtml(suggestion.text)}${suggestion.status === "pending_approval" ? " (pending approval)" : ""}</li>`).join("")}</ul>` : ""}
+              <pre>${escapeHtml(finding.sql)}</pre>
+            </details>`).join("") : "<p>No saved findings.</p>"}
+        </div>
+        <form id="session-context-form">
+          <label for="session-context">Notes for future questions</label>
+          <textarea id="session-context" name="context" rows="8" maxlength="8000"
+            ${dialog.pending ? "disabled" : ""}>${escapeHtml(dialog.draft)}</textarea>
+          ${dialog.error ? `<p role="alert">${escapeHtml(dialog.error)}</p>` : ""}
+          <div class="session-dialog-actions">
+            <button class="secondary" type="button" data-close-session-dialog ${dialog.pending ? "disabled" : ""}>Cancel</button>
+            <button class="primary" type="submit" ${dialog.pending || dialog.loading ? "disabled" : ""}>Save</button>
+          </div>
+        </form>
+      </section>
+    </div>`;
+}
+async function openSessionDialog(event) {
+  const session = state.conversations.find((item) => item.id === event.currentTarget.dataset.editSession);
+  if (!session) return;
+  const dialog = { id: session.id, title: session.title, draft: session.session_context || "", pending: false, error: "", loading: true, findings: [], mappings: [] };
+  state.sessionDialog = dialog;
+  render();
+  try {
+    const response = await fetch(
+      `/api/conversations/${encodeURIComponent(session.id)}?backend_url=${encodeURIComponent(state.backendUrl)}`,
+      { headers: authHeaders() }
+    );
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(formatApiResponseError(response, extractErrorMessage(payload)));
+    dialog.findings = payload.session_findings || [];
+    dialog.mappings = payload.session_mappings || [];
+  } catch (error) {
+    dialog.error = error.message;
+  } finally {
+    dialog.loading = false;
+    if (state.sessionDialog === dialog) {
+      render();
+      document.querySelector("#session-context")?.focus();
+    }
+  }
+}
+function closeSessionDialog() {
+  const id = state.sessionDialog?.id;
+  state.sessionDialog = null;
+  render();
+  Array.from(document.querySelectorAll("[data-edit-session]"))
+    .find((button) => button.dataset.editSession === id)?.focus();
+}
+async function mutateSession(id, method, context, disabledMappingIds) {
+  const suffix = method === "PATCH" ? "/context" : "";
+  const response = await fetch(
+    `/api/conversations/${encodeURIComponent(id)}${suffix}?backend_url=${encodeURIComponent(state.backendUrl)}`,
+    {
+      method,
+      headers: { "Content-Type": "application/json", ...authHeaders() },
+      ...(method === "PATCH" ? { body: JSON.stringify({ session_context: context, disabled_mapping_ids: disabledMappingIds }) } : {})
+    }
+  );
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(formatApiResponseError(response, extractErrorMessage(payload)));
+  return payload;
+}
+async function saveSessionContext(event) {
+  event.preventDefault();
+  const dialog = state.sessionDialog;
+  if (!dialog || dialog.pending) return;
+  dialog.pending = true;
+  dialog.error = "";
+  render();
+  try {
+    const disabled = new Set(
+      state.conversations.find((item) => item.id === dialog.id)?.summary?.disabled_mapping_ids || []
+    );
+    for (const mapping of dialog.mappings) {
+      if (mapping.enabled) disabled.delete(mapping.id);
+      else disabled.add(mapping.id);
+    }
+    const { item } = await mutateSession(dialog.id, "PATCH", dialog.draft, Array.from(disabled));
+    state.conversations = state.conversations.map((session) => session.id === dialog.id ? item : session);
+    closeSessionDialog();
+  } catch (error) {
+    dialog.pending = false;
+    dialog.error = error.message;
+    render();
+  }
+}
+async function deleteSession(event) {
+  const id = event.currentTarget.dataset.deleteSession;
+  const session = state.conversations.find((item) => item.id === id);
+  if (!session || state.pending || !window.confirm(`Delete the session “${session.title}”?`)) return;
+  try {
+    await mutateSession(id, "DELETE");
+    state.conversations = state.conversations.filter((item) => item.id !== id);
+    if (state.conversationId === id) newChat();
+    else render();
+  } catch (error) {
+    reportApiError(error, "Could not delete the session.");
+  }
 }
 function renderQueryForm() {
   const inputDisabled = state.pending || !state.token;
   return `
     <form id="query-form" class="query-bar">
       ${state.error ? `<div class="query-error" role="alert">${escapeHtml(state.error)}</div>` : ""}
-      <fieldset class="mode-control" ${inputDisabled ? "disabled" : ""}>
-        <legend>Work mode</legend>
-        <label class="${state.queryMode === "sql" ? "active" : ""}">
-          <input type="radio" name="mode" value="sql" ${state.queryMode === "sql" ? "checked" : ""}>
-          <span>SQL</span>
-        </label>
-        <label class="${state.queryMode === "analysis" ? "active" : ""}">
-          <input type="radio" name="mode" value="analysis" ${state.queryMode === "analysis" ? "checked" : ""}>
-          <span>Analysis</span>
-        </label>
-      </fieldset>
-      <textarea id="question-input" name="question" placeholder="${state.token ? "Ask your data" : "Log in to ask a question"}" rows="1" ${inputDisabled ? "disabled" : ""}></textarea>
+      <div class="query-mode-row">
+        <fieldset class="mode-control" aria-describedby="query-mode-hint" ${inputDisabled ? "disabled" : ""}>
+          <legend>Response mode</legend>
+          ${Object.entries(modeOptions).map(([mode, option]) => `
+            <label class="${state.queryMode === mode ? "active" : ""}" title="${escapeHtml(option.hint)}">
+              <input type="radio" name="mode" value="${mode}" ${state.queryMode === mode ? "checked" : ""}>
+              <span>${escapeHtml(option.label)}</span>
+            </label>`).join("")}
+        </fieldset>
+        <p id="query-mode-hint" class="query-mode-hint" aria-live="polite">${escapeHtml(modeOptions[state.queryMode].hint)}</p>
+      </div>
+      <textarea id="question-input" name="question" aria-label="Question about your data" placeholder="${state.token ? "Ask a question about your data" : "Log in to ask a question"}" rows="3" ${inputDisabled ? "disabled" : ""}></textarea>
       <button class="send-button" type="submit" aria-label="Send question" title="Send" ${inputDisabled ? "disabled" : ""}>
         ${renderIcon("arrowUp")}
       </button>
@@ -1349,6 +1512,8 @@ function renderPlaceholderView({ title, description, items }) {
 function render(options = {}) {
   if (!app) return;
   const historyScroll = captureHistoryScroll();
+  const visibleSessionsList = document.querySelector(".sessions-content:not([hidden]) .sessions-list");
+  state.sessionsScrollTop = visibleSessionsList?.scrollTop ?? state.sessionsScrollTop;
   app.innerHTML = `
     <main class="app-shell ${state.sidebarCollapsed ? "sidebar-collapsed" : ""}">
       ${renderSidebar()}
@@ -1371,6 +1536,7 @@ function render(options = {}) {
       ${state.dashboardWidgetDialogOpen ? renderDashboardWidgetDialog() : ""}
       ${state.saveWidgetDialogOpen ? renderSaveWidgetDialog() : ""}
       ${state.metricEditDialogOpen ? renderMetricEditDialog() : ""}
+      ${state.sessionDialog ? renderSessionDialog() : ""}
     </main>`;
   document.querySelectorAll("[data-view]").forEach((button) => {
     button.addEventListener("click", changeView);
@@ -1381,7 +1547,26 @@ function render(options = {}) {
   });
   document.querySelector("#query-form")?.addEventListener("submit", submitQuestion);
   document.querySelector("[data-logout]")?.addEventListener("click", logout);
-  document.querySelector("[data-new-chat]")?.addEventListener("click", newChat);
+  document.querySelectorAll("[data-new-chat]").forEach((button) => button.addEventListener("click", newChat));
+  document.querySelector("[data-toggle-sessions]")?.addEventListener("click", () => {
+    state.sessionsOpen = !state.sessionsOpen;
+    localStorage.setItem("gaard_client_sessions_open", String(state.sessionsOpen));
+    render();
+    document.querySelector("[data-toggle-sessions]")?.focus();
+  });
+  document.querySelectorAll("[data-edit-session]").forEach((button) => button.addEventListener("click", openSessionDialog));
+  document.querySelectorAll("[data-delete-session]").forEach((button) => button.addEventListener("click", deleteSession));
+  document.querySelector("[data-close-session-dialog]")?.addEventListener("click", closeSessionDialog);
+  document.querySelector("#session-context-form")?.addEventListener("submit", saveSessionContext);
+  document.querySelector("#session-context")?.addEventListener("input", (event) => {
+    state.sessionDialog.draft = event.currentTarget.value;
+  });
+  document.querySelectorAll("[data-session-mapping]").forEach((input) => input.addEventListener("change", () => {
+    const mapping = state.sessionDialog?.mappings.find((item) => item.id === input.dataset.sessionMapping);
+    if (mapping) mapping.enabled = input.checked;
+  }));
+  const sessionsList = document.querySelector(".sessions-list");
+  if (sessionsList) sessionsList.scrollTop = state.sessionsScrollTop;
   document.querySelectorAll("[data-open-login]").forEach((button) => {
     button.addEventListener("click", openLogin);
   });
@@ -1570,7 +1755,7 @@ async function loadConversations(options = {}) {
             const preferredId = state.conversationId || localStorage.getItem("gaard_client_active_conversation_id") || "";
             const conversation =
                 state.conversations.find((item) => item.id === preferredId) ||
-                state.conversations[0] ||
+                (localStorage.getItem("gaard_client_blank_session") === "true" ? null : state.conversations[0]) ||
                 null;
             if (conversation) {
                 await loadConversation(conversation.id, { silent: true });
@@ -1607,10 +1792,9 @@ async function loadConversation(conversationId, options = {}) {
             throw new Error(formatApiResponseError(response, extractErrorMessage(payload)));
         }
         if (payload.item) {
-            state.conversations = [
-                payload.item,
-                ...state.conversations.filter((item) => item.id !== payload.item.id)
-            ];
+            state.conversations = state.conversations.map((item) =>
+                item.id === payload.item.id ? payload.item : item
+            );
         }
         state.conversationsLoaded = true;
         state.conversationId = payload.item?.id || conversationId;
@@ -3056,6 +3240,7 @@ function newChat() {
   state.messages = [];
   state.conversationId = "";
   rememberActiveConversation("");
+  localStorage.setItem("gaard_client_blank_session", "true");
   state.error = "";
   state.activeView = "home";
   rememberActiveView(state.activeView);
@@ -3069,7 +3254,7 @@ function renderMessage(message) {
   const mockWarning = message.status === "ok" ? renderMockWarning(message.response?.metadata) : "";
   const saveNotice = renderSaveNotice(message);
   const explanation = renderAnswerExplanation(message);
-  const progress = message.mode === "analysis" ? renderAnalysisProgress(message) : "";
+  const progress = renderAnalysisProgress(message);
   const analysisReply = message.status === "waiting" ? renderAnalysisReply(message) : "";
   return `
     <article class="exchange ${message.status}" data-message-id="${escapeHtml(message.id)}">
@@ -3241,7 +3426,7 @@ function formatDuration(value) {
   return `${numeric} ms`;
 }
 function formatMode(value) {
-  return value === "analysis" ? "Analysis" : "SQL";
+  return modeOptions[normalizeQueryMode(value)].label;
 }
 function normalizeQueryMode(value) {
   return value === "analysis" ? "analysis" : "sql";
@@ -3266,6 +3451,7 @@ function formatDateTime(value) {
 function rememberActiveConversation(value) {
   const conversationId = String(value || "");
   if (conversationId) {
+    localStorage.removeItem("gaard_client_blank_session");
     localStorage.setItem("gaard_client_active_conversation_id", conversationId);
   } else {
     localStorage.removeItem("gaard_client_active_conversation_id");
@@ -3291,7 +3477,7 @@ function messagesFromConversationTurns(turns) {
     return {
       id: index + 1,
       question: turn.question || "",
-      mode: normalizeQueryMode(turn.mode),
+      mode: normalizeQueryMode(turn.metadata?.analysis_mode || turn.mode),
       status,
       response: status === "ok" ? response : null,
       error: status === "error" ? turn.answer || "Query failed." : "",
@@ -3303,8 +3489,9 @@ function messagesFromConversationTurns(turns) {
       explanationError: "",
       explanationMetadata: {},
       copyStatus: "idle",
-      progress: [],
-      progressOpen: false,
+      progress: (turn.analysis_progress || []).map(progressFromAnalysisEvent).filter(Boolean),
+      progressOpen: Boolean(turn.analysis_session_id &&
+        sessionStorage.getItem(`gaard_progress_open:${turn.analysis_session_id}`) === "true"),
       processingStage: "",
       analysisSessionId: turn.analysis_session_id || "",
       userQuestion: "",
@@ -3313,8 +3500,13 @@ function messagesFromConversationTurns(turns) {
   });
 }
 function handleModeChange(event) {
-  state.queryMode = normalizeQueryMode(event.currentTarget.value);
-  render();
+  const input = event.currentTarget;
+  state.queryMode = normalizeQueryMode(input.value);
+  localStorage.setItem("gaard_client_query_mode", state.queryMode);
+  input.closest("fieldset").querySelectorAll("label").forEach((label) => {
+    label.classList.toggle("active", label.querySelector("input").checked);
+  });
+  document.querySelector("#query-mode-hint").textContent = modeOptions[state.queryMode].hint;
 }
 function handleQuestionKeydown(event) {
   if (event.key === "Enter" && !event.shiftKey) {
@@ -3335,14 +3527,17 @@ function toggleAnalysisProgress(event) {
   const message = state.messages.find((item) => item.id === id);
   if (message) {
     message.progressOpen = details.open;
+    if (message.analysisSessionId) {
+      const key = `gaard_progress_open:${message.analysisSessionId}`;
+      if (details.open) sessionStorage.setItem(key, "true");
+      else sessionStorage.removeItem(key);
+    }
   }
 }
 function retryQuestion(event) {
   const id = Number(event.currentTarget.dataset.retryQuestion);
   const message = state.messages.find((item) => item.id === id);
   if (!message || state.pending) return;
-  state.queryMode = message.mode;
-  render();
   const refreshedInput = document.querySelector("#question-input");
   if (!refreshedInput || refreshedInput.disabled) return;
   refreshedInput.value = message.question;
@@ -3880,29 +4075,7 @@ async function submitQuestion(event) {
   state.messages.push(message);
   render({ scrollToLatest: true });
   try {
-    if (mode === "analysis") {
-      await submitAnalysisQuestion(message, question);
-    } else {
-      const response = await fetch("/api/query/stream", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...authHeaders()
-        },
-        body: JSON.stringify({
-          question,
-          mode,
-          datasource_ids: state.selectedDatasourceIds,
-          ...conversationPayload(),
-          backend_url: state.backendUrl
-        })
-      });
-      if (!response.ok) {
-        const payload = await response.json().catch(() => ({}));
-        throw new Error(formatApiResponseError(response, extractErrorMessage(payload)));
-      }
-      await readQueryStream(message, response);
-    }
+    await submitAnalysisQuestion(message, question);
   } catch (error) {
     message.status = "error";
     message.error = error.message || "Request failed.";
@@ -3911,56 +4084,6 @@ async function submitQuestion(event) {
     state.pending = false;
     render();
   }
-}
-async function readQueryStream(message, response) {
-  if (!response.body) {
-    throw new Error("Streaming response is not available.");
-  }
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let finalReceived = false;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() || "";
-    for (const line of lines) {
-      finalReceived = handleQueryStreamLine(message, line) || finalReceived;
-    }
-  }
-  buffer += decoder.decode();
-  if (buffer.trim()) {
-    finalReceived = handleQueryStreamLine(message, buffer) || finalReceived;
-  }
-  if (!finalReceived) {
-    throw new Error("Query stream ended without a final response.");
-  }
-}
-function handleQueryStreamLine(message, line) {
-  const trimmed = line.trim();
-  if (!trimmed) return false;
-  const payload = JSON.parse(trimmed);
-  if (payload?.error?.message) {
-    throw new Error(payload.error.message);
-  }
-  if (payload?.stage) {
-    message.processingStage = payload.stage === "waiting_on_data_server"
-      ? "Waiting on data server..."
-      : "Processing query..";
-    render();
-  }
-  if (payload?.final) {
-    syncConversationFromResponse(payload.final);
-    message.status = "ok";
-    message.response = payload.final;
-    message.processingStage = "";
-    void loadConversations({ silent: true });
-    render();
-    return true;
-  }
-  return false;
 }
 async function submitAnalysisQuestion(message, question) {
   const response = await fetch("/api/analysis/stream", {
@@ -3971,6 +4094,7 @@ async function submitAnalysisQuestion(message, question) {
     },
     body: JSON.stringify({
       question,
+      mode: message.mode,
       datasource_ids: state.selectedDatasourceIds,
       ...conversationPayload(),
       backend_url: state.backendUrl
@@ -4055,6 +4179,8 @@ function handleAnalysisStreamLine(message, line) {
   if (!trimmed) return false;
   const payload = JSON.parse(trimmed);
   if (payload?.error?.message) {
+    syncConversationFromResponse({ metadata: { conversation: payload.error.conversation } });
+    void loadConversations({ silent: true }).then(() => render());
     throw new Error(payload.error.message);
   }
   if (payload?.final) {
@@ -4063,7 +4189,20 @@ function handleAnalysisStreamLine(message, line) {
     message.response = payload.final;
     message.dataOpen = message.mode === "analysis" && getRows(payload.final).length > 0;
     message.userQuestion = "";
-    void loadConversations({ silent: true });
+    void loadConversations({ silent: true }).then(() => render());
+    const token = state.token;
+    const conversationId = state.conversationId;
+    for (const delay of [3500, 9000]) {
+      window.setTimeout(() => {
+        if (state.token === token && state.conversationId === conversationId && !state.pending &&
+            !state.sessionDialog && !state.conversationsLoading && state.activeView === "home") {
+          void loadConversations({ silent: true }).then(() => {
+            if (!state.sessionDialog && !state.pending && state.activeView === "home" &&
+                !document.querySelector("#question-input")?.value) render();
+          });
+        }
+      }, delay);
+    }
     render();
     return true;
   }
@@ -4075,15 +4214,7 @@ function handleAnalysisStreamLine(message, line) {
     const question = extractUserQuestion(payload);
     message.status = "waiting";
     message.userQuestion = question;
-    message.progress = [
-      ...message.progress,
-      {
-        event: "user_question",
-        title: "GAARD needs your clarification",
-        detail: question,
-        items: []
-      }
-    ];
+    message.progress = [...message.progress, progressFromAnalysisEvent(payload)];
     render();
     return false;
   }
@@ -4116,6 +4247,9 @@ function extractUserQuestion(payload) {
 }
 function progressFromAnalysisEvent(payload) {
   const event = String(payload?.event || "");
+  if (event === "user_question") {
+    return { event, title: "GAARD needs your clarification", detail: extractUserQuestion(payload), items: [] };
+  }
   if (event === "analysis_step") {
     const step = payload.analysis_step || {};
     return {
@@ -4156,7 +4290,8 @@ function progressFromAnalysisEvent(payload) {
       detail: result.answer || "",
       items: [
         result.sql ? `SQL: ${result.sql}` : "",
-        Array.isArray(result.rows) ? `Rows: ${result.rows.length}` : ""
+        Number.isInteger(result.row_count) ? `Rows: ${result.row_count}`
+          : Array.isArray(result.rows) ? `Rows: ${result.rows.length}` : ""
       ].filter(Boolean)
     };
   }
@@ -4171,6 +4306,9 @@ function progressFromAnalysisEvent(payload) {
         suggestion.confidence !== void 0 ? `Confidence: ${suggestion.confidence}` : ""
       ].filter(Boolean)
     };
+  }
+  if (event === "sql_repair") {
+    return { event, title: "GAARD is correcting the SQL query", detail: payload.sql_repair?.detail || "", items: [] };
   }
   if (event === "limit_reached") {
     return {
@@ -4290,45 +4428,21 @@ function findHistoryScrollAnchor(history) {
   return null;
 }
 function restoreHistoryScroll(snapshot, options = {}) {
-  if (options.scrollToLatest || snapshot?.atBottom) {
-    scrollToLatest();
+  const history = document.querySelector(".history");
+  if (!history) return;
+  if (options.scrollToLatest || !snapshot || snapshot.atBottom) {
+    history.scrollTop = history.scrollHeight;
     return;
   }
-  if (!snapshot) return;
-  const restore = () => {
-    const history = document.querySelector(".history");
-    if (!history) return;
-    const maxScrollTop = Math.max(0, history.scrollHeight - history.clientHeight);
-    const anchor = snapshot.anchorId
-      ? Array.from(history.querySelectorAll("[data-message-id]")).find((message) => message.dataset.messageId === snapshot.anchorId)
-      : null;
-    if (anchor) {
-      const historyRect = history.getBoundingClientRect();
-      const anchorOffset = anchor.getBoundingClientRect().top - historyRect.top;
-      history.scrollTop = Math.max(0, Math.min(maxScrollTop, history.scrollTop + anchorOffset - snapshot.anchorOffset));
-      return;
-    }
-    history.scrollTop = Math.max(0, Math.min(maxScrollTop, snapshot.scrollTop));
-  };
-  restore();
-  requestAnimationFrame(() => {
-    restore();
-    requestAnimationFrame(restore);
-  });
-}
-function scrollToLatest() {
-  const scroll = () => {
-    const history = document.querySelector(".history");
-    if (!history) return;
-    history.scrollTo({
-      top: history.scrollHeight,
-      behavior: "auto"
-    });
-  };
-  requestAnimationFrame(() => {
-    scroll();
-    requestAnimationFrame(scroll);
-  });
+  const anchor = snapshot.anchorId
+    ? Array.from(history.querySelectorAll("[data-message-id]")).find((message) => message.dataset.messageId === snapshot.anchorId)
+    : null;
+  if (anchor) {
+    const offset = anchor.getBoundingClientRect().top - history.getBoundingClientRect().top;
+    history.scrollTop += offset - snapshot.anchorOffset;
+  } else {
+    history.scrollTop = snapshot.scrollTop;
+  }
 }
 render();
 void refreshPasswordChangeRequirement();

@@ -98,3 +98,24 @@ def test_query_pipeline_can_return_raw_sql_output_without_interpretation() -> No
     assert response.metadata["output_classification_mode"] == "none"
     assert response.metadata["output_classification"] == "unknown"
     assert response.metadata["raw_sql_output"] is True
+
+
+def test_interpreter_receives_original_question_after_sql_rewrite() -> None:
+    class CheckingGenerator:
+        def generate(self, request: QueryRequest) -> GeneratedSql:
+            assert request.question == "How many rows?"
+            return GeneratedSql(sql="SELECT 1 AS value")
+
+    class CheckingInterpreter:
+        def interpret(self, request: QueryRequest, result: QueryResult, sql: str = "") -> str:
+            assert request.question == "Ile jest wierszy?"
+            return "Jeden wiersz."
+
+    request = QueryRequest(question="How many rows?")
+    request._original_question = "Ile jest wierszy?"
+    pipeline = QueryPipeline(
+        sql_generator=CheckingGenerator(),
+        executor=StaticExecutor(),
+        interpreter=CheckingInterpreter(),
+    )
+    assert pipeline.handle(request).answer == "Jeden wiersz."

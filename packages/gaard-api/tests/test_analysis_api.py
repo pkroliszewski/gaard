@@ -134,13 +134,15 @@ def create_active_default_datasource() -> DatasourceConnector:
         return connector
 
 
+@pytest.mark.parametrize("mode", ["analysis", "sql"])
 def test_analysis_stream_runs_final_query_and_persists_session(
     analysis_client: TestClient,
+    mode: str,
 ) -> None:
     headers = auth_headers(analysis_client)
 
     response = analysis_client.post(
-        "/api/v1/analysis/stream",
+        f"/api/v1/analysis/stream?mode={mode}",
         headers=headers,
         json={
             "question": "Ilu jest pacjentów?",
@@ -163,7 +165,7 @@ def test_analysis_stream_runs_final_query_and_persists_session(
     assert final["sql"] == "SELECT COUNT(*) AS patients_count FROM patients"
     assert final["rows"] == [{"patients_count": 140}]
     assert "140" in final["answer"]
-    assert final["metadata"]["analysis_mode"] == "analysis"
+    assert final["metadata"]["analysis_mode"] == mode
     assert final["metadata"]["analysis_session_id"] == session_id
 
     dump_response = analysis_client.get(f"/api/v1/analysis/{session_id}", headers=headers)
@@ -1046,8 +1048,7 @@ def test_analysis_suppresses_supporting_rows_when_final_says_data_is_not_applica
                         "We need the hospital cost from the medical_procedures table."
                     ),
                     database_question=(
-                        "SELECT base_price FROM medical_procedures "
-                        "WHERE name = 'Cardiology consultation';"
+                        "What base price is listed for Cardiology consultation?"
                     ),
                 )
 
@@ -1118,3 +1119,148 @@ def test_analysis_suppresses_supporting_rows_when_final_says_data_is_not_applica
         final["metadata"]["analysis_supporting_data_suppressed_reason"]
         == "final_answer_says_supporting_data_is_not_applicable"
     )
+
+
+def test_planner_keeps_final_action_when_observation_is_reported_as_finding() -> None:
+    decision = analysis_module.parse_analysis_decision(
+        """{
+          "action": "run_final_query",
+          "final_question": "Ilu pacjentów ma cukrzycę?",
+          "business_logic": {"evidence_refs": [26, "gaard-audit:26"]},
+          "finding_usages": [
+            {"observation_id": 13, "description": "Odczyt katalogu diagnoz"},
+            {"finding_id": "finding-1", "usage": "used", "statement": "Existing finding"}
+          ]
+        }"""
+    )
+
+    assert decision.action == analysis_module.AnalysisAction.RUN_FINAL_QUERY
+    assert decision.final_question == "Ilu pacjentów ma cukrzycę?"
+    assert [item.finding_id for item in decision.finding_usages] == ["finding-1"]
+    assert decision.business_logic.evidence_refs == ["gaard-audit:26"]
+
+
+def test_planner_routes_scope_question_to_user() -> None:
+    question = "Czy chcesz wyświetlić wszystkie schorzenia w bazie, czy wykluczyć cukrzycę?"
+    decision = analysis_module.coerce_database_evidence_decision(
+        analysis_module.AnalysisPlannerDecision(
+            action=analysis_module.AnalysisAction.ASK_DATABASE,
+            database_question=question,
+        )
+    )
+
+    assert decision.action == analysis_module.AnalysisAction.ASK_USER
+    assert decision.user_question == question
+    assert decision.database_question == ""
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Select the patients' last names and the count of distinct appointments "
+            "where the diagnosis name is exactly 'Migraine', grouping by patient "
+            "and keeping only those with a count greater than one.",
+            False,
+        ),
+        ("Select all patients", False),
+        ("SELECT name FROM diagnoses", True),
+        ("SELECT 1", True),
+        ("```sql\nWITH d AS (SELECT name FROM diagnoses) SELECT name FROM d;\n```", True),
+    ],
+)
+def test_planner_distinguishes_sql_from_english(text: str, expected: bool) -> None:
+    assert analysis_module.is_planner_sql(text) is expected
+
+
+def test_sql_repair_does_not_publish_procedural_answer(
+    analysis_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    actions = iter([
+        analysis_module.AnalysisPlannerDecision(
+            action=analysis_module.AnalysisAction.RUN_FINAL_QUERY,
+            final_question="SELECT COUNT(*) FROM patients",
+        ),
+        analysis_module.AnalysisPlannerDecision(
+            action=analysis_module.AnalysisAction.ANSWER_FROM_CONTEXT,
+            answer="Proszę policzyć pacjentów.",
+        ),
+        analysis_module.AnalysisPlannerDecision(
+            action=analysis_module.AnalysisAction.RUN_FINAL_QUERY,
+            final_question="Ilu jest pacjentów?",
+        ),
+    ])
+
+    class Planner:
+        def decide(self, request: Any, datasource_context: Any, context: dict[str, Any]):
+            return next(actions)
+
+    monkeypatch.setattr(analysis_module, "create_analysis_planner", Planner)
+    response = analysis_client.post(
+        "/api/v1/analysis/stream",
+        headers=auth_headers(analysis_client),
+        json={"question": "Ilu jest pacjentów?"},
+    )
+    events = parse_ndjson(response.text)
+    rejections = [event["decision_rejected"]["reason"] for event in events
+                  if event["event"] == "decision_rejected"]
+    assert rejections == ["planner_returned_sql", "planner_repair_not_executable"]
+    assert events[-1]["final"]["rows"] == [{"patients_count": 140}]
+
+
+def test_sql_execution_failure_is_recorded_as_conversation_evidence(
+    analysis_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gaard_core.errors import QueryExecutionError
+
+    def fail(*args: Any, **kwargs: Any) -> QueryResponse:
+        raise QueryExecutionError(
+            sql="SELECT GROUP_CONCAT(DISTINCT name, ', ') FROM diagnoses",
+            error_detail="DISTINCT aggregates must have exactly one argument",
+        )
+
+    headers = auth_headers(analysis_client)
+    monkeypatch.setattr(analysis_module, "run_sql_request", fail)
+    events = parse_ndjson(analysis_client.post(
+        "/api/v1/analysis/stream?mode=sql",
+        headers=headers,
+        json={"question": "Ilu jest pacjentów?", "datasource_ids": ["default"]},
+    ).text)
+
+    error = events[-1]["error"]
+    conversation_id = error["conversation"]["id"]
+    result = analysis_client.get(f"/api/v1/conversations/{conversation_id}", headers=headers).json()
+    assert result["turns"][-1]["status"] == "failed"
+    assert result["turns"][-1]["mode"] == "sql"
+    assert result["session_findings"][-1]["query_failure"]["detail"] == error["message"]
+
+
+def test_sql_execution_repair_retries_with_database_error(
+    analysis_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gaard_core.errors import QueryExecutionError
+
+    original_run = analysis_module.run_sql_request
+    calls = []
+
+    def run(*args: Any, **kwargs: Any) -> QueryResponse:
+        calls.append(kwargs["investigation_context"])
+        if len(calls) == 1:
+            raise QueryExecutionError(
+                sql="SELECT GROUP_CONCAT(DISTINCT name, ', ') FROM diagnoses",
+                error_detail="DISTINCT aggregates must have exactly one argument",
+            )
+        return original_run(*args, **kwargs)
+
+    monkeypatch.setattr(analysis_module, "run_sql_request", run)
+    events = parse_ndjson(analysis_client.post(
+        "/api/v1/analysis/stream?mode=sql",
+        headers=auth_headers(analysis_client),
+        json={"question": "Ilu jest pacjentów?", "datasource_ids": ["default"]},
+    ).text)
+
+    assert len(calls) == 2
+    assert "GROUP_CONCAT(DISTINCT name" in calls[-1]
+    assert "DISTINCT aggregates must have exactly one argument" in calls[-1]
+    assert any(event["event"] == "sql_repair" for event in events)
+    assert events[-1]["final"]["rows"] == [{"patients_count": 140}]

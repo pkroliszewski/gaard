@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from numbers import Number
 from typing import Any
@@ -13,10 +14,11 @@ from gaard_core.query_pipeline.models import (
     QueryRequest,
     QueryResponse,
 )
-from sqlalchemy import desc, select
+from sqlalchemy import desc, select, update
 
 from gaard_api.admin.database import create_session
-from gaard_api.admin.models import Conversation, ConversationTurn
+from gaard_api.admin.models import AnalysisSessionRecord, Conversation, ConversationTurn
+from gaard_api.admin.services import record_admin_audit
 
 CONTEXT_TURN_LIMIT = 4
 SAFE_ANSWER_CLASSIFICATIONS = {
@@ -88,9 +90,56 @@ def load_conversation_for_owner(
             select(Conversation).where(
                 Conversation.conversation_id == conversation_id,
                 Conversation.owner_user_id == principal.owner_user_id,
+                Conversation.status != "deleted",
             )
         )
         return detach_conversation(record) if record is not None else None
+
+
+def update_owned_conversation(
+    conversation_id: str,
+    principal: ConversationPrincipal,
+    *,
+    session_context: str | None = None,
+    disabled_mapping_ids: list[str] | None = None,
+) -> dict[str, Any] | None:
+    with create_session() as session:
+        record = session.scalar(
+            select(Conversation).where(
+                Conversation.conversation_id == conversation_id,
+                Conversation.owner_user_id == principal.owner_user_id,
+                Conversation.status != "deleted",
+            )
+        )
+        if record is None:
+            return None
+
+        if session_context is None:
+            record.status = "deleted"
+            action = "conversation.delete"
+        else:
+            summary = json_loads(record.summary_json, {})
+            if not isinstance(summary, dict):
+                summary = {}
+            summary["session_context"] = session_context.strip()
+            if disabled_mapping_ids is not None:
+                summary["disabled_mapping_ids"] = list(dict.fromkeys(disabled_mapping_ids))
+            session.execute(
+                update(Conversation).where(Conversation.id == record.id).values(
+                    summary_json=json_dumps(summary), updated_at=Conversation.updated_at,
+                )
+            )
+            action = "conversation.context.update"
+
+        record_admin_audit(
+            session=session,
+            actor=principal.owner_username,
+            action=action,
+            resource_type="conversation",
+            resource_id=conversation_id,
+        )
+        session.commit()
+        return serialize_conversation(record)
 
 
 def ensure_conversation(
@@ -129,9 +178,9 @@ def build_compact_conversation_context(
                 select(ConversationTurn)
                 .where(
                     ConversationTurn.conversation_id == conversation_id,
-                    ConversationTurn.status == "completed",
+                    ConversationTurn.status.in_(("completed", "failed")),
                 )
-                .order_by(desc(ConversationTurn.id))
+                .order_by(desc(ConversationTurn.created_at), desc(ConversationTurn.id))
                 .limit(limit)
             )
         )
@@ -140,6 +189,120 @@ def build_compact_conversation_context(
         "conversation_id": conversation_id,
         "turns": [compact_turn_context(turn) for turn in reversed(turns)],
     }
+
+
+def build_session_findings(
+    conversation_id: str,
+    allowed_datasource_ids: set[str],
+) -> list[dict[str, Any]]:
+    findings = []
+    with create_session() as session:
+        turns = session.scalars(
+            select(ConversationTurn)
+            .where(
+                ConversationTurn.conversation_id == conversation_id,
+                ConversationTurn.status.in_(("completed", "failed")),
+                ConversationTurn.sql != "",
+            )
+            .order_by(desc(ConversationTurn.created_at), desc(ConversationTurn.id))
+            .limit(8)
+        ).all()
+        for turn in reversed(turns):
+            context = compact_turn_context(turn)
+            sources = set(context["datasource_ids"] or [context["datasource_id"]])
+            if not sources or not sources <= allowed_datasource_ids:
+                continue
+            result_summary = dict(context["result_summary"])
+            if not re.search(r"\bcount\s*\(", turn.sql, re.IGNORECASE):
+                result_summary.pop("scalar_count", None)
+            item = {
+                "question": turn.original_question,
+                "sql": turn.sql,
+                "status": turn.status,
+                "query_failure": context["query_failure"],
+                "sql_repair": context["sql_repair"],
+                "result_summary": result_summary,
+                "verified_mappings": [],
+                "steps": [],
+                "suggestions": [],
+            }
+            if turn.analysis_session_id:
+                record = session.scalar(
+                    select(AnalysisSessionRecord).where(
+                        AnalysisSessionRecord.session_id == turn.analysis_session_id
+                    )
+                )
+                if record is not None:
+                    state = json_loads(record.context_json, {})
+                    if isinstance(state, dict):
+                        item["verified_mappings"] = [
+                            mapping for mapping in state.get("verified_mappings", [])
+                            if mapping.get("datasource_id") in allowed_datasource_ids
+                        ]
+                        item["steps"] = [
+                            decision["visible_reasoning"]
+                            for decision in state.get("decisions", [])
+                            if decision.get("visible_reasoning")
+                        ][-8:]
+                    events = json_loads(record.events_json, [])
+                    if isinstance(events, list):
+                        item["suggestions"] = [
+                            {"text": suggestion["rule_text"], "status": suggestion.get("status")}
+                            for event in events
+                            if isinstance(event, dict)
+                            and isinstance(
+                                suggestion := event.get("business_logic_suggestion"), dict
+                            )
+                            and suggestion.get("rule_text")
+                            and suggestion.get("status") != "skipped"
+                        ][-5:]
+            findings.append(item)
+    return findings
+
+
+def build_session_mappings(
+    conversation_id: str,
+    allowed_datasource_ids: set[str],
+    *,
+    disabled_mapping_ids: list[str] | None = None,
+    include_disabled: bool = False,
+    limit: int = 40,
+) -> list[dict[str, Any]]:
+    mappings: dict[tuple[str, str, str], dict[str, Any]] = {}
+    disabled = set(disabled_mapping_ids or [])
+    with create_session() as session:
+        records = session.scalars(
+            select(AnalysisSessionRecord.context_json)
+            .join(
+                ConversationTurn,
+                ConversationTurn.analysis_session_id == AnalysisSessionRecord.session_id,
+            )
+            .where(
+                ConversationTurn.conversation_id == conversation_id,
+                ConversationTurn.status == "completed",
+                AnalysisSessionRecord.status == "completed",
+                AnalysisSessionRecord.context_json.contains('"verified_mappings"'),
+            )
+            .order_by(desc(ConversationTurn.created_at), desc(ConversationTurn.id))
+        )
+        for raw_context in records:
+            context = json_loads(raw_context, {})
+            for mapping in context.get("verified_mappings", []):
+                source = mapping.get("datasource_id")
+                if source not in allowed_datasource_ids:
+                    continue
+                key = (
+                    source, mapping["code_field"], str(mapping["code"]),
+                )
+                mapping_id = json_dumps(key)
+                if mapping_id in disabled and not include_disabled:
+                    continue
+                mappings.setdefault(key, {
+                    **mapping, "id": mapping_id, "enabled": mapping_id not in disabled,
+                })
+                if len(mappings) >= limit:
+                    return list(mappings.values())
+    return list(mappings.values())
 
 
 def list_conversations_for_owner(
@@ -152,7 +315,10 @@ def list_conversations_for_owner(
         rows = list(
             session.scalars(
                 select(Conversation)
-                .where(Conversation.owner_user_id == principal.owner_user_id)
+                .where(
+                    Conversation.owner_user_id == principal.owner_user_id,
+                    Conversation.status != "deleted",
+                )
                 .order_by(desc(Conversation.updated_at), desc(Conversation.id))
                 .limit(bounded_limit)
             )
@@ -164,6 +330,7 @@ def list_conversation_turns(
     conversation_id: str,
     *,
     limit: int = 100,
+    allowed_datasource_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     bounded_limit = max(1, min(int(limit), 200))
     with create_session() as session:
@@ -171,11 +338,66 @@ def list_conversation_turns(
             session.scalars(
                 select(ConversationTurn)
                 .where(ConversationTurn.conversation_id == conversation_id)
-                .order_by(desc(ConversationTurn.id))
+                .order_by(desc(ConversationTurn.created_at), desc(ConversationTurn.id))
                 .limit(bounded_limit)
             )
         )
-    return [serialize_conversation_turn(row) for row in reversed(rows)]
+        session_ids = {row.analysis_session_id for row in rows if row.analysis_session_id}
+        progress = {}
+        if allowed_datasource_ids and session_ids:
+            records = session.scalars(
+                select(AnalysisSessionRecord).where(
+                    AnalysisSessionRecord.session_id.in_(session_ids)
+                )
+            )
+            for record in records:
+                context = json_loads(record.context_json, {})
+                if context.get("conversation_id") != conversation_id:
+                    continue
+                sources = set(context.get("datasource_ids") or [record.datasource_id])
+                if sources <= allowed_datasource_ids:
+                    progress[record.session_id] = conversation_progress_events(record.events_json)
+    return [
+        {
+            **serialize_conversation_turn(row),
+            "analysis_progress": progress.get(row.analysis_session_id, []),
+        }
+        for row in reversed(rows)
+    ]
+
+
+def conversation_progress_events(events_json: str) -> list[dict[str, Any]]:
+    fields = {
+        "analysis_step": ("iteration", "visible_question", "visible_reasoning"),
+        "decision": (
+            "action", "visible_reasoning", "visible_question", "user_question",
+            "database_question", "final_question",
+        ),
+        "user_question": ("question",),
+        "database_question": ("question", "final"),
+        "database_result": ("sql",),
+        "business_logic_suggestion": ("enabled", "title", "rule_text", "error_category", "confidence"),
+        "limit_reached": ("analysis_loop_count",),
+        "sql_repair": ("detail",),
+    }
+    progress = []
+    for event in json_loads(events_json, []):
+        event_type = event.get("event")
+        if event_type not in fields:
+            continue
+        payload = event.get(event_type)
+        if not isinstance(payload, dict):
+            continue
+        visible = {key: payload[key] for key in fields[event_type] if key in payload}
+        if event_type == "decision":
+            visible["answer"] = bool(payload.get("answer"))
+        if event_type == "database_result":
+            visible["row_count"] = len(payload.get("rows") or [])
+            metadata = payload.get("metadata") or {}
+            if metadata.get("output_classification") in SAFE_ANSWER_CLASSIFICATIONS:
+                visible["answer"] = payload.get("answer", "")
+        progress.append({"event": event_type, "sequence": event.get("sequence"), event_type: visible})
+    return progress
 
 
 def record_conversation_turn(
@@ -331,6 +553,8 @@ def compact_turn_context(turn: ConversationTurn) -> dict[str, Any]:
         "context_model_response": metadata.get("context_model_response") or {},
         "working_context": metadata.get("working_context") or {},
         "result_summary": metadata.get("result_summary") or {},
+        "query_failure": metadata.get("query_failure"),
+        "sql_repair": metadata.get("sql_repair"),
     }
     if output_classification in SAFE_ANSWER_CLASSIFICATIONS:
         payload["answer"] = turn.answer
@@ -353,6 +577,8 @@ def compact_response_metadata(metadata: dict[str, Any]) -> dict[str, Any]:
         "intent_confidence",
         "llm_sql_language",
         "output_classification",
+        "query_failure",
+        "sql_repair",
         "sql_generation_mode",
     }
     return {key: metadata[key] for key in allowed_keys if key in metadata}
@@ -503,6 +729,8 @@ def serialize_conversation(record: Conversation) -> dict[str, Any]:
         "datasource_ids": datasource_ids,
         "turn_count": int(summary.get("turn_count") or 0),
         "latest_question": str(summary.get("latest_question") or ""),
+        "session_context": str(summary.get("session_context") or ""),
+        "description": str(summary.get("description") or ""),
         "summary": summary,
         "created_at": iso(record.created_at),
         "updated_at": iso(record.updated_at),
