@@ -1,3 +1,15 @@
+### v0.2.21 - Analysis session memory and query recovery
+
+- Update analysis planning, conversation memory, and query recovery.
+- Preserve recorded findings, verified lookup values, user session notes, and
+  failed-query details for follow-up analysis and explanations.
+- Add a session panel with context editing, reusable-value controls, and session
+  deletion to the client.
+- Retry repairable SQL failures through the normal query validation pipeline
+  and retain the original question's language when interpreting results.
+- Align all six public distribution versions and internal dependencies at
+  `0.2.21`. Private extension versions are unchanged.
+
 ### v0.2.16 API - Investigation findings release
 
 - Added the missing `openpyxl` development dependency required by the clean
